@@ -1,0 +1,212 @@
+esphome:
+  name: generic-pid-simulation
+  on_boot:
+    priority: -100
+    then:
+      - lambda: |-
+          // Set initial room temp
+          id(simulated_temp_state) = 17.0;
+          id(room_temperature_sensor).publish_state(17.0);
+          
+          // Initialize the dead time buffer with zeros
+          for (int i = 0; i < 10; i++) {
+            id(dead_time_queue).push_back(0.0);
+          }
+
+esp8266:
+  board: esp01_1m
+
+logger:
+  level: INFO
+
+api:
+
+ota:
+  - platform: esphome
+    password: "testpassword123"
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "Generic PID Fallback Hotspot"
+    password: "testpassword"
+
+captive_portal:
+
+external_components:
+  - source:
+      type: local
+      path: components
+
+# Global variables to track the simulation state
+globals:
+  # current heater power
+  - id: current_heater_power
+    type: float
+    initial_value: '0.0'
+  # temperature of the room
+  - id: simulated_temp_state
+    type: float
+    initial_value: '17.0'
+  # ambient temperature that the room cools towards
+  - id: ambient_temp
+    type: float
+    initial_value: '17.0'
+  # buffer to implement dead time
+  - id: dead_time_queue
+    type: std::deque<float>
+  # iteration counter for logging purposes
+  - id: it_number
+    type: int
+    initial_value: '0'
+
+# Mock temperature sensor, that updates slightly faster than the controller and main loop
+sensor:
+  - platform: template
+    name: "Simulated Room Temperature"
+    id: room_temperature_sensor
+    unit_of_measurement: "°C"
+    accuracy_decimals: 2
+    update_interval: 200ms
+    lambda: |-
+      return id(simulated_temp_state);
+
+# Mock heater
+output:
+  - platform: template
+    id: heater_pwm
+    type: float
+    write_action:
+      - lambda: |-
+          id(current_heater_power) = state;
+
+number:
+  # external setpoint
+  - platform: template
+    name: "PID Target Setpoint"
+    id: target_setpoint
+    unit_of_measurement: "°C"
+    min_value: 18.0
+    max_value: 25.0
+    step: 0.5
+    optimistic: true
+
+  # external Kp, Ki, Kd tunable parameters
+  - platform: template
+    name: "PID Kp"
+    id: pid_kp
+    unit_of_measurement: ""
+    min_value: 0.0
+    max_value: 10.0
+    step: 0.1
+    optimistic: true
+    initial_value: 0.3985
+  - platform: template
+    name: "PID Ki"
+    id: pid_ki
+    unit_of_measurement: ""
+    min_value: 0.0
+    max_value: 10.0
+    step: 0.1
+    optimistic: true
+    initial_value: 0.0822
+  - platform: template
+    name: "PID Kd"
+    id: pid_kd
+    unit_of_measurement: ""
+    min_value: 0.0
+    max_value: 10.0
+    step: 0.1
+    optimistic: true
+    initial_value: 0.1395
+
+# switch to enable/disable the PID controller during the simulation
+# By default it starts of in the disabled state.
+# If the switch were to start off in enabled state, it would override 'enabled_by_default' config option (enabled_by_default uses a setter, which runs before the switch).
+switch:
+  - platform: template
+    name: "PID Enable Flag"
+    id: pid_enable_flag
+    optimistic: true
+
+# Generic PID Controller
+GenericPIDController:
+  id: pid_controller
+  update_interval: 500ms
+  control_parameters:
+    kp: 0.3985
+    ki: 0.0822
+    kd: 0.1395
+    default_setpoint: 20
+    feedforward_value: 0.0
+  input_sensor: room_temperature_sensor
+  output_actuator: heater_pwm
+  external_setpoint: target_setpoint
+  external_K_p: pid_kp
+  external_K_i: pid_ki
+  external_K_d: pid_kd
+  external_on_off_switch: pid_enable_flag
+  enabled_by_default: true
+  relay_autotuning:
+    enabled: false
+    setpoint_crossing_count: 10
+    low_power_multiplier: 0.28
+    high_power_multiplier: 0.61
+  cohen_coon_autotuning:
+    enabled: false
+    setpoint_epsilon: 0.01
+    step_change: 0.5
+    max_samples: 20000
+
+# The FOPDT Simulation Loop
+interval:
+  - interval: 500ms
+    then:
+      - lambda: |-
+          // on/off switch starts off in disabled state (without publishing its state!). 
+          // To ensure that disabling the controller later on in the simulation works, publish_state needs to be used here
+          if (id(it_number) == 1) {
+            id(pid_enable_flag).publish_state(true);
+            id(target_setpoint).publish_state(20.0);
+          }
+
+          // Push current power to the back of the queue
+          id(dead_time_queue).push_back(id(current_heater_power));
+          
+          // Pull the delayed power from the front of the queue
+          float delayed_power = id(dead_time_queue).front();
+          id(dead_time_queue).pop_front();
+          
+          float current_temp = id(simulated_temp_state);
+          float ambient = id(ambient_temp);
+          // FOPDT Constants
+          // Gain (K) = 7.0
+          // Time Constant (tau) = 30 seconds
+          // Sample time (dT) = 0.5 seconds
+          float K = 7.0;
+          float tau = 30.0;
+          float dT = 0.5;
+          
+          // Discrete first-order heat equation
+          float heat_loss = (current_temp > ambient) ? (current_temp - ambient) : 0.0f;
+          float next_temp = current_temp + (dT / tau) * (K * delayed_power - heat_loss);
+
+          // Room temperature cannot go below ambient.
+          if (next_temp < ambient) {
+            next_temp = ambient;
+          }
+          
+          // Update simulation 
+          id(simulated_temp_state) = next_temp;
+          id(room_temperature_sensor).publish_state(next_temp);
+          id(it_number)++;
+          
+          ESP_LOGI("PID_Simulation", "Iteration:%d, Setpoint: %.2f, Current temperature: %.2f", id(it_number), id(target_setpoint).state, current_temp);
+          
+          if (id(it_number) == 500) {
+            id(target_setpoint).publish_state(21.0);
+          }
+          if (id(it_number) == 1000) {
+            id(target_setpoint).publish_state(19.0);
+          }
