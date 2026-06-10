@@ -37,3 +37,4 @@ Optional parameters:
 # Additional stuff
 An example config is provided (`fopdt.yaml`), with a First Order Plus Dead Time simulation of a room with a heater. To use it, you need to create a `secrets.yaml` file in the same directory as the example config and define `wifi_ssid` as well as `wifi_password`.
 
+`fopdt_simulation.yaml` is the config file used for creating this simulation graph (`relay_vs_cohencoon_fopdt.png`).
